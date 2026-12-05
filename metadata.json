@@ -1,0 +1,6 @@
+{
+  "name": "SWEETEX AI",
+  "description": "SWEETEX AI — Conversational AI assistant with real-time live voice, multimodal chat, image studio, video studio, and persistent history.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,132 @@
+@import "tailwindcss";
+@import "katex/dist/katex.min.css";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: "Plus Jakarta Sans", "Hind Siliguri", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-body: "DM Sans", "Hind Siliguri", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  html,
+  body {
+    font-family: var(--font-body);
+    height: 100%;
+    overflow-x: hidden;
+    overscroll-behavior-y: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
+  }
+
+  /* Crisp, bold app-style icon stroke weight across all interface views */
+  svg.lucide {
+    stroke-width: 2.4;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  svg.lucide.icon-bold {
+    stroke-width: 2.75;
+  }
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Font size preferences controlled by settings */
+html[data-font-size="small"] {
+  font-size: 14px;
+}
+html[data-font-size="medium"] {
+  font-size: 15.5px;
+}
+html[data-font-size="large"] {
+  font-size: 17px;
+}
+
+/* Clean custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(120, 120, 128, 0.28);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(120, 120, 128, 0.45);
+}
+
+/* Prose / Markdown table & code styling */
+.sweetex-prose {
+  line-height: 1.65;
+  word-break: break-word;
+}
+.sweetex-prose p + p {
+  margin-top: 0.75rem;
+}
+.sweetex-prose ul {
+  list-style-type: disc;
+  padding-left: 1.5rem;
+  margin: 0.5rem 0;
+}
+.sweetex-prose ol {
+  list-style-type: decimal;
+  padding-left: 1.5rem;
+  margin: 0.5rem 0;
+}
+.sweetex-prose li + li {
+  margin-top: 0.25rem;
+}
+.sweetex-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.85rem 0;
+  font-size: 0.9rem;
+  font-variant-numeric: tabular-nums;
+}
+.sweetex-prose th,
+.sweetex-prose td {
+  border: 1px solid rgba(128, 128, 128, 0.22);
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+}
+.sweetex-prose th {
+  font-weight: 600;
+  background: rgba(128, 128, 128, 0.08);
+}
+.sweetex-prose blockquote {
+  border-left: 2px solid rgba(128, 128, 128, 0.35);
+  padding-left: 0.9rem;
+  margin: 0.75rem 0;
+  opacity: 0.85;
+}
+.sweetex-prose a {
+  color: #10a37f;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.sweetex-prose h1, .sweetex-prose h2, .sweetex-prose h3 {
+  font-weight: 600;
+  margin-top: 1.1rem;
+  margin-bottom: 0.45rem;
+}
+.sweetex-prose h1 { font-size: 1.35rem; }
+.sweetex-prose h2 { font-size: 1.18rem; }
+.sweetex-prose h3 { font-size: 1.05rem; }

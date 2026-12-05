@@ -1,0 +1,1921 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  BatteryCharging,
+  Check,
+  ChevronLeft,
+  Circle,
+  CloudUpload,
+  Code2,
+  Columns2,
+  Copy,
+  Download,
+  ExternalLink,
+  Eye,
+  FileCode2,
+  FolderTree,
+  Globe,
+  History,
+  Loader2,
+  Menu,
+  Monitor,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Send,
+  Smartphone,
+  Sparkles,
+  Square,
+  Trash2,
+  Wifi,
+} from 'lucide-react';
+import { apiFetch, downloadAuthedFile, getMemoryAuthToken } from '../lib/api';
+import { bundleFilesForClientPreview } from '../lib/previewBundler';
+import type {
+  AndroidBuildConfig,
+  BuilderChatMessage,
+  BuilderFile,
+  BuilderProject,
+  BuilderProjectVersion,
+  BuilderPromptSpec,
+  UserSettings,
+} from '../types';
+import { BrandLogo } from './BrandLogo';
+import { DeveloperPromptForm } from './DeveloperPromptForm';
+import { MarkdownMessage } from './MarkdownMessage';
+
+interface DeveloperStudioViewProps {
+  settings: UserSettings;
+  onOpenMobileSidebar: () => void;
+}
+
+type StudioSideTab = 'ai' | 'share' | 'versions';
+type MainWorkspaceTab = 'preview' | 'split' | 'code';
+type MobilePane = 'preview' | 'code' | 'ai' | 'share';
+
+const QUICK_AI_EDITS = [
+  'এই বাটনের রং ও ডিজাইন আরও বাস্তবসম্মত করো',
+  'লগইন ও প্রোফাইল অংশটি আরও উন্নত করো',
+  'মোবাইল স্ক্রিন লেআউট আরও নিখুঁত করো',
+  'ডার্ক/লাইট থিম সুইচ বাটন যোগ করো',
+];
+
+export const DeveloperStudioView: React.FC<DeveloperStudioViewProps> = ({
+  settings,
+  onOpenMobileSidebar,
+}) => {
+  const isBn = settings.general.language !== 'en';
+
+  const [projects, setProjects] = useState<Array<BuilderProject & { fileCount?: number }>>([]);
+  const [loadingProjects, setLoadingProjects] = useState(true);
+  const [activeProject, setActiveProject] = useState<BuilderProject | null>(null);
+  const [versions, setVersions] = useState<BuilderProjectVersion[]>([]);
+  const [chatMessages, setChatMessages] = useState<BuilderChatMessage[]>([]);
+
+  // Generation progress state
+  const [generating, setGenerating] = useState(false);
+  const [genProgress, setGenProgress] = useState({ stage: '', percent: 0, message: '' });
+  const [errorMsg, setErrorMsg] = useState('');
+  const [toastMsg, setToastMsg] = useState('');
+
+  // Workspace view states
+  const [mainTab, setMainTab] = useState<MainWorkspaceTab>('preview');
+  const [sideTab, setSideTab] = useState<StudioSideTab>('ai');
+  const [mobilePane, setMobilePane] = useState<MobilePane>('preview');
+  const [previewDevice, setPreviewDevice] = useState<'desktop' | 'mobile'>('desktop');
+  const [previewTargetEntry, setPreviewTargetEntry] = useState<string>('index.html');
+  const [previewRefreshKey, setPreviewRefreshKey] = useState(0);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [phoneScreenMode, setPhoneScreenMode] = useState<'app' | 'home' | 'recents'>('app');
+  const previewIframeRef = useRef<HTMLIFrameElement | null>(null);
+
+  // Live phone status clock
+  const [phoneTime, setPhoneTime] = useState(() =>
+    new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  );
+
+  // Code Editor state
+  const [activeFilePath, setActiveFilePath] = useState<string>('index.html');
+  const [hasUnsavedEdits, setHasUnsavedEdits] = useState(false);
+  const [savingFiles, setSavingFiles] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [creatingFile, setCreatingFile] = useState(false);
+  const [newFileName, setNewFileName] = useState('');
+
+  // AI Edit state
+  const [aiPrompt, setAiPrompt] = useState('');
+  const [aiEditing, setAiEditing] = useState(false);
+  const chatBottomRef = useRef<HTMLDivElement | null>(null);
+
+  // Publish & Android config state
+  const [publishing, setPublishing] = useState(false);
+  const [androidDraft, setAndroidDraft] = useState<AndroidBuildConfig | null>(null);
+  const [savingAndroid, setSavingAndroid] = useState(false);
+
+  // Debounced SQLite runtime data persistence
+  const runtimeSyncTimerRef = useRef<number | null>(null);
+  const activeProjectIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    activeProjectIdRef.current = activeProject?.id || null;
+  }, [activeProject?.id]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setPhoneTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+    }, 30000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const showNotice = useCallback((msg: string) => {
+    setToastMsg(msg);
+    window.setTimeout(() => setToastMsg(''), 3000);
+  }, []);
+
+  const loadProjects = useCallback(async () => {
+    setLoadingProjects(true);
+    try {
+      const res = await apiFetch<{ projects: Array<BuilderProject & { fileCount?: number }> }>(
+        '/api/builder/projects'
+      );
+      setProjects(res.projects);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to load projects.');
+    } finally {
+      setLoadingProjects(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadProjects();
+  }, [loadProjects]);
+
+  useEffect(() => {
+    const onMsg = (e: MessageEvent) => {
+      if (!e.data || typeof e.data !== 'object') return;
+      if (e.data.type === 'mafia-preview-error') {
+        const msg = String(e.data.message || 'Runtime preview error');
+        setPreviewError(msg);
+      } else if (e.data.type === 'mafia-phone-exit-to-home') {
+        setPhoneScreenMode('home');
+      } else if (e.data.type === 'mafia-app-storage-sync') {
+        const projectId = activeProjectIdRef.current;
+        const payload = e.data.data;
+        if (!projectId || !payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+        const cleanData: Record<string, string> = {};
+        for (const [k, v] of Object.entries(payload as Record<string, unknown>)) {
+          if (typeof k === 'string' && typeof v === 'string') {
+            cleanData[k] = v;
+          }
+        }
+        setActiveProject((prev) => (prev && prev.id === projectId ? { ...prev, runtimeData: cleanData } : prev));
+        if (runtimeSyncTimerRef.current) window.clearTimeout(runtimeSyncTimerRef.current);
+        runtimeSyncTimerRef.current = window.setTimeout(() => {
+          void apiFetch(`/api/builder/projects/${projectId}/runtime-data`, {
+            method: 'PUT',
+            body: JSON.stringify({ data: cleanData }),
+          }).catch(() => {});
+        }, 450);
+      }
+    };
+    window.addEventListener('message', onMsg);
+    return () => {
+      window.removeEventListener('message', onMsg);
+      if (runtimeSyncTimerRef.current) window.clearTimeout(runtimeSyncTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [chatMessages.length]);
+
+  const applyProjectData = useCallback(
+    (proj: BuilderProject, vers: BuilderProjectVersion[], msgs: BuilderChatMessage[]) => {
+      setActiveProject(proj);
+      setVersions(vers);
+      setChatMessages(msgs);
+      setAndroidDraft(proj.androidConfig);
+      setPreviewError(null);
+      setHasUnsavedEdits(false);
+      setPreviewDevice(proj.targetType === 'android' ? 'mobile' : 'desktop');
+      setPreviewTargetEntry(proj.entryHtml || 'index.html');
+      setPhoneScreenMode('app');
+      const firstFile =
+        proj.files.find((f) => f.path === proj.entryHtml)?.path ||
+        proj.files[0]?.path ||
+        'index.html';
+      setActiveFilePath(firstFile);
+      setMainTab('preview');
+      setMobilePane('preview');
+    },
+    []
+  );
+
+  const handleOpenProject = async (id: string) => {
+    setErrorMsg('');
+    try {
+      const res = await apiFetch<{
+        project: BuilderProject;
+        versions: BuilderProjectVersion[];
+        messages: BuilderChatMessage[];
+      }>(`/api/builder/projects/${id}`);
+      applyProjectData(res.project, res.versions, res.messages);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to open project.');
+    }
+  };
+
+  const handleDeleteProject = async (id: string) => {
+    try {
+      await apiFetch(`/api/builder/projects/${id}`, { method: 'DELETE' });
+      setProjects((prev) => prev.filter((p) => p.id !== id));
+      if (activeProject?.id === id) setActiveProject(null);
+      showNotice(isBn ? 'প্রজেক্ট মুছে ফেলা হয়েছে।' : 'Project deleted.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to delete project.');
+    }
+  };
+
+  const handleStartGenerate = async (spec: BuilderPromptSpec) => {
+    setGenerating(true);
+    setErrorMsg('');
+    setGenProgress({
+      stage: 'analyzing',
+      percent: 8,
+      message: isBn ? 'চাহিদা বিশ্লেষণ শুরু হচ্ছে...' : 'Analyzing requirements...',
+    });
+
+    try {
+      const headers = new Headers({
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'SWEETEX',
+      });
+      const token = getMemoryAuthToken();
+      if (token) headers.set('Authorization', `Bearer ${token}`);
+
+      const res = await fetch('/api/builder/projects/generate', {
+        method: 'POST',
+        headers,
+        credentials: 'include',
+        body: JSON.stringify(spec),
+      });
+
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({ error: `Error ${res.status}` }));
+        throw new Error(errBody.error || `Generation failed (${res.status})`);
+      }
+
+      const reader = res.body?.getReader();
+      if (!reader) throw new Error('Stream unavailable.');
+
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let currentEvent = 'message';
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        for (const rawLine of lines) {
+          const line = rawLine.trimEnd();
+          if (!line || line.startsWith(':')) continue;
+          if (line.startsWith('event:')) {
+            currentEvent = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            const payloadStr = line.slice(5).trim();
+            try {
+              const payload = JSON.parse(payloadStr) as Record<string, unknown>;
+              if (currentEvent === 'progress') {
+                setGenProgress({
+                  stage: String(payload.stage || ''),
+                  percent: Number(payload.percent || 0),
+                  message: String(payload.message || ''),
+                });
+              } else if (currentEvent === 'complete') {
+                const proj = payload.project as BuilderProject;
+                const vers = (payload.versions || []) as BuilderProjectVersion[];
+                const msgs = (payload.messages || []) as BuilderChatMessage[];
+                applyProjectData(proj, vers, msgs);
+                void loadProjects();
+                showNotice(isBn ? 'আপনার ওয়েবসাইট ও অ্যাপ এখন রানের জন্য প্রস্তুত!' : 'Ready to run & use!');
+              } else if (currentEvent === 'error') {
+                throw new Error(String(payload.error || 'AI generation failed.'));
+              }
+            } catch (parseErr) {
+              if (currentEvent === 'error') throw parseErr;
+            }
+          }
+        }
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Generation failed.');
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const handleAiEditSubmit = async (
+    customPrompt?: string,
+    mode: 'design-update' | 'code-ask' | 'fix-error' = 'design-update'
+  ) => {
+    if (!activeProject) return;
+    const promptText = (customPrompt ?? aiPrompt).trim();
+    if (!promptText || aiEditing) return;
+
+    setAiEditing(true);
+    setErrorMsg('');
+    if (!customPrompt) setAiPrompt('');
+
+    try {
+      const res = await apiFetch<{
+        project: BuilderProject;
+        changedFiles: string[];
+        versions: BuilderProjectVersion[];
+        messages: BuilderChatMessage[];
+      }>(`/api/builder/projects/${activeProject.id}/ai-edit`, {
+        method: 'POST',
+        body: JSON.stringify({
+          instruction: promptText,
+          activeFilePath,
+          mode,
+        }),
+      });
+
+      setActiveProject(res.project);
+      setVersions(res.versions);
+      setChatMessages(res.messages);
+      setPreviewError(null);
+      setHasUnsavedEdits(false);
+      setPreviewRefreshKey((k) => k + 1);
+
+      if (res.changedFiles.length > 0) {
+        if (!res.changedFiles.includes(activeFilePath)) {
+          setActiveFilePath(res.changedFiles[0]);
+        }
+        showNotice(
+          isBn
+            ? `${res.changedFiles.length}টি ফাইল আপডেট হয়েছে ও প্রিভিউ রিফ্রেশ করা হয়েছে।`
+            : `Updated ${res.changedFiles.length} file(s) & refreshed preview.`
+        );
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'AI edit failed.');
+    } finally {
+      setAiEditing(false);
+    }
+  };
+
+  const activeFile: BuilderFile | undefined = useMemo(() => {
+    if (!activeProject) return undefined;
+    return activeProject.files.find((f) => f.path === activeFilePath) || activeProject.files[0];
+  }, [activeProject, activeFilePath]);
+
+  const handleLocalCodeChange = (newContent: string) => {
+    if (!activeProject || !activeFile) return;
+    setActiveProject((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        files: prev.files.map((f) => (f.path === activeFile.path ? { ...f, content: newContent } : f)),
+      };
+    });
+    setHasUnsavedEdits(true);
+    setPreviewError(null);
+  };
+
+  const handleSaveManualFiles = async (createSnapshot = false) => {
+    if (!activeProject) return;
+    setSavingFiles(true);
+    try {
+      const res = await apiFetch<{
+        project: BuilderProject;
+        versions: BuilderProjectVersion[];
+      }>(`/api/builder/projects/${activeProject.id}/files`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          files: activeProject.files,
+          createSnapshot,
+          label: `Edited ${activeFilePath}`,
+        }),
+      });
+      setActiveProject(res.project);
+      setVersions(res.versions);
+      setHasUnsavedEdits(false);
+      setPreviewRefreshKey((k) => k + 1);
+      showNotice(isBn ? 'কোড সংরক্ষণ ও প্রিভিউ আপডেট হয়েছে।' : 'Saved & refreshed preview.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to save files.');
+    } finally {
+      setSavingFiles(false);
+    }
+  };
+
+  const handleAddNewFile = () => {
+    if (!activeProject) return;
+    const clean = newFileName
+      .trim()
+      .replace(/\\/g, '/')
+      .replace(/^\/+/, '')
+      .replace(/\.\./g, '');
+    if (!clean) return;
+    if (activeProject.files.some((f) => f.path === clean)) {
+      setActiveFilePath(clean);
+      setCreatingFile(false);
+      setNewFileName('');
+      return;
+    }
+    const ext = clean.split('.').pop()?.toLowerCase() || 'txt';
+    const lang =
+      ext === 'html'
+        ? 'html'
+        : ext === 'css'
+          ? 'css'
+          : ext === 'js'
+            ? 'javascript'
+            : ext === 'ts' || ext === 'tsx'
+              ? 'typescript'
+              : ext === 'dart'
+                ? 'dart'
+                : ext === 'json'
+                  ? 'json'
+                  : 'plaintext';
+    setActiveProject((prev) =>
+      prev
+        ? {
+            ...prev,
+            files: [...prev.files, { path: clean, language: lang, content: '', summary: 'Custom file' }],
+          }
+        : prev
+    );
+    setActiveFilePath(clean);
+    setHasUnsavedEdits(true);
+    setCreatingFile(false);
+    setNewFileName('');
+  };
+
+  const handleDeleteFile = (pathToDelete: string) => {
+    if (!activeProject || activeProject.files.length <= 1) return;
+    const remaining = activeProject.files.filter((f) => f.path !== pathToDelete);
+    setActiveProject((prev) => (prev ? { ...prev, files: remaining } : prev));
+    if (activeFilePath === pathToDelete && remaining[0]) {
+      setActiveFilePath(remaining[0].path);
+    }
+    setHasUnsavedEdits(true);
+  };
+
+  const handleRestoreVersion = async (versionId: string, versionNumber: number) => {
+    if (!activeProject) return;
+    try {
+      const res = await apiFetch<{
+        project: BuilderProject;
+        versions: BuilderProjectVersion[];
+      }>(`/api/builder/projects/${activeProject.id}/restore/${versionId}`, {
+        method: 'POST',
+      });
+      setActiveProject(res.project);
+      setVersions(res.versions);
+      setHasUnsavedEdits(false);
+      setPreviewError(null);
+      setPreviewRefreshKey((k) => k + 1);
+      showNotice(
+        isBn ? `ভার্সন v${versionNumber} রিস্টোর করা হয়েছে।` : `Restored version v${versionNumber}.`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to restore version.');
+    }
+  };
+
+  const handleDownload = async (scope: 'full' | 'android' | 'standalone' | 'android-html') => {
+    if (!activeProject) return;
+    try {
+      if (hasUnsavedEdits) {
+        await handleSaveManualFiles(false);
+      }
+      const slug = activeProject.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'mafia-app';
+      const ext = scope === 'standalone' || scope === 'android-html' ? 'html' : 'zip';
+      await downloadAuthedFile(
+        `/api/builder/projects/${activeProject.id}/download?scope=${scope}`,
+        `${slug}-${scope}.${ext}`
+      );
+      showNotice(isBn ? 'ডাউনলোড শুরু হয়েছে!' : 'Download started!');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Download failed.');
+    }
+  };
+
+  const handlePublish = async () => {
+    if (!activeProject) return;
+    setPublishing(true);
+    setErrorMsg('');
+    try {
+      if (hasUnsavedEdits) {
+        await handleSaveManualFiles(false);
+      }
+      const res = await apiFetch<{
+        project: BuilderProject;
+        publicUrl: string;
+      }>(`/api/builder/projects/${activeProject.id}/publish`, {
+        method: 'POST',
+        body: JSON.stringify({ provider: 'mafia-cloud' }),
+      });
+      setActiveProject(res.project);
+      void loadProjects();
+      showNotice(isBn ? 'লাইভ লিংক তৈরি ও পাবলিশ হয়েছে!' : 'Published live!');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Publish failed.');
+    } finally {
+      setPublishing(false);
+    }
+  };
+
+  const handleSaveAndroidSettings = async () => {
+    if (!activeProject || !androidDraft) return;
+    setSavingAndroid(true);
+    setErrorMsg('');
+    try {
+      const res = await apiFetch<{
+        project: BuilderProject;
+      }>(`/api/builder/projects/${activeProject.id}/android-build`, {
+        method: 'POST',
+        body: JSON.stringify(androidDraft),
+      });
+      setActiveProject(res.project);
+      setAndroidDraft(res.project.androidConfig);
+      showNotice(isBn ? 'অ্যান্ড্রয়েড অ্যাপ কনফিগ সংরক্ষিত হয়েছে।' : 'Android app settings saved.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to save Android settings.');
+    } finally {
+      setSavingAndroid(false);
+    }
+  };
+
+  const handleResetRuntimeData = async () => {
+    if (!activeProject) return;
+    try {
+      await apiFetch(`/api/builder/projects/${activeProject.id}/runtime-data`, {
+        method: 'PUT',
+        body: JSON.stringify({ data: {} }),
+      });
+      setActiveProject((prev) => (prev ? { ...prev, runtimeData: {} } : prev));
+      setPreviewRefreshKey((k) => k + 1);
+      showNotice(isBn ? 'অ্যাপের সেভ করা ডাটা রিসেট হয়েছে।' : 'App runtime data reset.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to reset data.');
+    }
+  };
+
+  const hasAndroidPreviewFile = useMemo(() => {
+    if (!activeProject) return false;
+    return activeProject.files.some((f) => f.path === 'android_preview.html');
+  }, [activeProject]);
+
+  const bundledPreviewHtml = useMemo(() => {
+    if (!activeProject) return '';
+    const entry =
+      previewTargetEntry === 'android_preview.html' && hasAndroidPreviewFile
+        ? 'android_preview.html'
+        : activeProject.entryHtml;
+    return bundleFilesForClientPreview(activeProject.files, entry, {
+      initialRuntimeData: activeProject.runtimeData || {},
+    });
+  }, [activeProject, previewTargetEntry, hasAndroidPreviewFile]);
+
+  const codeLineCount = useMemo(() => {
+    return (activeFile?.content || '').split('\n').length;
+  }, [activeFile?.content]);
+
+  const phoneAppIconUrl = useMemo(() => {
+    const svgFile = activeProject?.files.find((f) => f.path === 'assets/icon/app_icon.svg');
+    if (!svgFile?.content || !svgFile.content.includes('<svg')) return null;
+    try {
+      return `data:image/svg+xml;utf8,${encodeURIComponent(svgFile.content)}`;
+    } catch {
+      return null;
+    }
+  }, [activeProject?.files]);
+
+  const handlePhoneButton = (action: 'back' | 'home' | 'recents') => {
+    if (action === 'home') {
+      setPhoneScreenMode('home');
+      try {
+        previewIframeRef.current?.contentWindow?.postMessage({ type: 'mafia-phone-home' }, '*');
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    if (action === 'recents') {
+      setPhoneScreenMode((prev) => (prev === 'recents' ? 'app' : 'recents'));
+      return;
+    }
+    // action === 'back'
+    if (phoneScreenMode === 'recents') {
+      setPhoneScreenMode('app');
+      return;
+    }
+    if (phoneScreenMode === 'home') {
+      return;
+    }
+    try {
+      previewIframeRef.current?.contentWindow?.postMessage({ type: 'mafia-phone-back' }, '*');
+    } catch {
+      setPhoneScreenMode('home');
+    }
+  };
+
+  // Generation Step-by-Step Dark Progress Overlay
+  const generationBanner = generating && (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
+      <div className="w-full max-w-md rounded-2xl border border-[#1C212C] bg-[#0B0D12] p-6 shadow-2xl">
+        <div className="flex items-center gap-3">
+          <BrandLogo size={36} />
+          <div>
+            <h3 className="font-display text-base font-bold text-slate-100">
+              {isBn ? 'Mafia AI ধাপে ধাপে তৈরি করছে...' : 'Engineering step-by-step...'}
+            </h3>
+            <p className="text-xs text-slate-400">{genProgress.message}</p>
+          </div>
+        </div>
+
+        <div className="mt-5">
+          <div className="mb-1.5 flex items-center justify-between text-xs font-semibold text-slate-300">
+            <span className="capitalize">{genProgress.stage || 'building'}</span>
+            <span className="font-mono tabular-nums text-[#10A37F]">{genProgress.percent}%</span>
+          </div>
+          <div className="h-2.5 w-full overflow-hidden rounded-full bg-[#161B26]">
+            <div
+              className="h-full rounded-full bg-[#10A37F] transition-all duration-500"
+              style={{ width: `${Math.max(8, genProgress.percent)}%` }}
+            />
+          </div>
+        </div>
+
+        <div className="mt-5 grid grid-cols-4 gap-2 text-center text-[11px] font-medium">
+          {[
+            { key: 'analyzing', label: isBn ? 'বিশ্লেষণ' : 'Analyze' },
+            { key: 'database', label: isBn ? 'ডাটাবেস' : 'Database' },
+            { key: 'coding', label: isBn ? 'কোড ও UI' : 'UI & App' },
+            { key: 'packaging', label: isBn ? 'যাচাই ও রান' : 'Verify' },
+          ].map((step) => {
+            const active = genProgress.stage === step.key;
+            return (
+              <div
+                key={step.key}
+                className={`rounded-lg border px-2 py-1.5 ${
+                  active
+                    ? 'border-[#10A37F] bg-[#10A37F]/15 font-semibold text-[#34D399]'
+                    : 'border-[#1C212C] bg-[#050608] text-slate-500'
+                }`}
+              >
+                {step.label}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+
+  const renderLiveRunner = () => {
+    if (!activeProject) return null;
+
+    const iframeNode = (
+      <iframe
+        ref={previewIframeRef}
+        key={`${activeProject.id}-${activeProject.currentVersion}-${previewTargetEntry}-${previewRefreshKey}`}
+        title={`${activeProject.name} Live Runner`}
+        sandbox="allow-scripts allow-forms allow-modals"
+        srcDoc={bundledPreviewHtml}
+        className="h-full w-full bg-[#050608]"
+      />
+    );
+
+    if (previewDevice === 'desktop') {
+      return (
+        <div className="h-full w-full overflow-hidden rounded-xl border border-[#1C212C] bg-[#0B0D12] shadow-2xl">
+          {iframeNode}
+        </div>
+      );
+    }
+
+    const appLabel = activeProject.androidConfig.appName || activeProject.name;
+    const iconBg = activeProject.androidConfig.iconColor || '#10A37F';
+    const iconSym = (activeProject.androidConfig.iconSymbol || appLabel.slice(0, 2) || 'MA').toUpperCase();
+
+    const renderLauncherIconBadge = (sizeClass = 'h-14 w-14 rounded-[18px]') =>
+      phoneAppIconUrl ? (
+        <img
+          src={phoneAppIconUrl}
+          alt={appLabel}
+          className={`${sizeClass} object-cover shadow-lg ring-1 ring-white/15`}
+        />
+      ) : (
+        <div
+          className={`flex ${sizeClass} items-center justify-center font-display text-lg font-extrabold text-white shadow-lg ring-1 ring-white/15`}
+          style={{ background: `linear-gradient(135deg, ${iconBg}, #0F172A)` }}
+        >
+          {iconSym}
+        </div>
+      );
+
+    // Realistic Android Smartphone Chassis on Dark Canvas
+    return (
+      <div className="relative flex max-h-full flex-col items-center justify-center py-1">
+        <div className="relative flex h-[min(760px,calc(100vh-148px))] w-[364px] max-w-full flex-col rounded-[42px] border-[6px] border-[#262E3D] bg-[#040507] p-2 shadow-[0_24px_64px_rgba(0,0,0,0.85)] ring-1 ring-white/10">
+          <div className="pointer-events-none absolute -right-[9px] top-24 h-14 w-[3px] rounded-r bg-[#334155]" />
+          <div className="pointer-events-none absolute -right-[9px] top-44 h-9 w-[3px] rounded-r bg-[#334155]" />
+
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[34px] bg-black">
+            <div className="relative flex h-7 shrink-0 items-center justify-between bg-black px-5 text-[11px] font-semibold text-white select-none">
+              <span className="font-mono tabular-nums">{phoneTime}</span>
+              <div
+                aria-hidden="true"
+                className="absolute left-1/2 top-1.5 h-3.5 w-3.5 -translate-x-1/2 rounded-full border border-slate-800 bg-[#050505]"
+              />
+              <div className="flex items-center gap-1.5 text-[10px]">
+                <span className="font-mono">5G</span>
+                <Wifi className="h-3 w-3" />
+                <div className="flex items-center gap-0.5">
+                  <BatteryCharging className="h-3.5 w-3.5 text-emerald-400" />
+                  <span className="font-mono tabular-nums">96%</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="relative min-h-0 flex-1 overflow-hidden bg-[#050608]">
+              {/* Keep-alive Running App Layer */}
+              <div className={phoneScreenMode === 'app' ? 'h-full w-full' : 'hidden'}>
+                {iframeNode}
+              </div>
+
+              {/* Authentic Android Home Screen Launcher */}
+              {phoneScreenMode === 'home' && (
+                <div
+                  className="flex h-full flex-col justify-between px-5 py-6 text-white"
+                  style={{
+                    background:
+                      'radial-gradient(circle at 30% 18%, rgba(16,163,127,0.22), transparent 52%), radial-gradient(circle at 80% 75%, rgba(59,130,246,0.16), transparent 55%), linear-gradient(180deg, #060911 0%, #030407 100%)',
+                  }}
+                >
+                  <div>
+                    <div className="mt-2 text-center">
+                      <div className="font-mono text-4xl font-bold tracking-tight text-white tabular-nums">
+                        {phoneTime}
+                      </div>
+                      <div className="mt-1 text-[11px] font-medium text-slate-300">
+                        {new Date().toLocaleDateString(isBn ? 'bn-BD' : 'en-US', {
+                          weekday: 'long',
+                          day: 'numeric',
+                          month: 'short',
+                        })}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setPhoneScreenMode('app')}
+                      className="mt-5 flex w-full items-center justify-between rounded-full border border-white/15 bg-white/10 px-4 py-2.5 text-left text-xs text-slate-200 backdrop-blur-md transition hover:bg-white/15"
+                    >
+                      <span className="truncate">{appLabel} · {isBn ? 'খুঁজুন বা খুলুন...' : 'Tap to open app...'}</span>
+                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#10A37F]" />
+                    </button>
+
+                    {/* Home Screen App Icons Grid */}
+                    <div className="mt-7 grid grid-cols-4 gap-x-3 gap-y-5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (hasAndroidPreviewFile) setPreviewTargetEntry('android_preview.html');
+                          setPhoneScreenMode('app');
+                        }}
+                        className="group flex flex-col items-center gap-1.5"
+                      >
+                        <div className="relative transition-transform group-hover:scale-105 group-active:scale-95">
+                          {renderLauncherIconBadge('h-14 w-14 rounded-[18px]')}
+                          <span className="absolute -right-1 -top-1 h-3 w-3 rounded-full border-2 border-[#050608] bg-[#10A37F]" />
+                        </div>
+                        <span className="line-clamp-2 text-center text-[11px] font-medium leading-tight text-slate-100">
+                          {appLabel}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPreviewTargetEntry(activeProject.entryHtml || 'index.html');
+                          setPhoneScreenMode('app');
+                        }}
+                        className="group flex flex-col items-center gap-1.5"
+                      >
+                        <div className="flex h-14 w-14 items-center justify-center rounded-[18px] bg-gradient-to-br from-sky-500 to-blue-700 shadow-lg ring-1 ring-white/15 transition-transform group-hover:scale-105 group-active:scale-95">
+                          <Globe className="h-6 w-6 text-white" />
+                        </div>
+                        <span className="text-center text-[11px] font-medium leading-tight text-slate-200">
+                          {isBn ? 'ব্রাউজার' : 'Browser'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSideTab('share');
+                          setMobilePane('share');
+                        }}
+                        className="group flex flex-col items-center gap-1.5"
+                      >
+                        <div className="flex h-14 w-14 items-center justify-center rounded-[18px] bg-gradient-to-br from-emerald-500 to-teal-700 shadow-lg ring-1 ring-white/15 transition-transform group-hover:scale-105 group-active:scale-95">
+                          <CloudUpload className="h-6 w-6 text-white" />
+                        </div>
+                        <span className="text-center text-[11px] font-medium leading-tight text-slate-200">
+                          {isBn ? 'পাবলিশ' : 'Publish'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void handleResetRuntimeData();
+                          setPhoneScreenMode('app');
+                        }}
+                        className="group flex flex-col items-center gap-1.5"
+                      >
+                        <div className="flex h-14 w-14 items-center justify-center rounded-[18px] bg-gradient-to-br from-slate-700 to-slate-900 shadow-lg ring-1 ring-white/15 transition-transform group-hover:scale-105 group-active:scale-95">
+                          <RotateCcw className="h-6 w-6 text-slate-200" />
+                        </div>
+                        <span className="text-center text-[11px] font-medium leading-tight text-slate-200">
+                          {isBn ? 'রিসেট' : 'Reset'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Android Launcher Dock */}
+                  <div className="rounded-3xl border border-white/10 bg-white/5 px-4 py-2.5 backdrop-blur-md">
+                    <div className="flex items-center justify-around">
+                      <button
+                        type="button"
+                        onClick={() => setPhoneScreenMode('app')}
+                        className="transition-transform hover:scale-110 active:scale-95"
+                        title={appLabel}
+                      >
+                        {renderLauncherIconBadge('h-10 w-10 rounded-xl')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPreviewTargetEntry(activeProject.entryHtml || 'index.html');
+                          setPhoneScreenMode('app');
+                        }}
+                        className="flex h-10 w-10 items-center justify-center rounded-xl bg-sky-600/80 text-white transition-transform hover:scale-110"
+                        title={isBn ? 'ওয়েব ভিউ' : 'Web View'}
+                      >
+                        <Globe className="h-5 w-5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSideTab('ai')}
+                        className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-600/80 text-white transition-transform hover:scale-110"
+                        title={isBn ? 'AI পরিবর্তন' : 'AI Customize'}
+                      >
+                        <Sparkles className="h-5 w-5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Authentic Android Recents / App Switcher */}
+              {phoneScreenMode === 'recents' && (
+                <div className="flex h-full flex-col justify-between bg-[#070A11] p-5 text-white">
+                  <div className="text-center text-xs font-semibold text-slate-400">
+                    {isBn ? 'সাম্প্রতিক খোলা অ্যাপ (Recents)' : 'Recent Apps'}
+                  </div>
+
+                  <div className="my-auto rounded-2xl border border-[#232B3A] bg-[#0D111A] p-4 shadow-2xl">
+                    <div className="flex items-center gap-3">
+                      {renderLauncherIconBadge('h-11 w-11 rounded-xl')}
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-bold text-white">{appLabel}</p>
+                        <p className="truncate font-mono text-[10px] text-slate-400">
+                          {activeProject.androidConfig.packageName}
+                        </p>
+                      </div>
+                      <span className="rounded-md bg-[#10A37F]/20 px-2 py-0.5 text-[10px] font-semibold text-[#34D399]">
+                        {isBn ? 'চলমান' : 'Active'}
+                      </span>
+                    </div>
+
+                    <div className="mt-4 flex flex-col gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setPhoneScreenMode('app')}
+                        className="flex min-h-[38px] items-center justify-center rounded-xl bg-[#10A37F] text-xs font-semibold text-white transition hover:bg-[#0D8A6B]"
+                      >
+                        {isBn ? 'অ্যাপে ফিরে যান' : 'Resume App'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPreviewRefreshKey((k) => k + 1);
+                          setPhoneScreenMode('app');
+                        }}
+                        className="flex min-h-[36px] items-center justify-center gap-1.5 rounded-xl border border-[#232B3A] bg-[#050608] text-xs font-semibold text-slate-200 hover:bg-[#161B26]"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        <span>{isBn ? 'নতুন করে চালু করুন' : 'Restart App'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setPhoneScreenMode('home')}
+                    className="mx-auto rounded-full border border-white/15 bg-white/5 px-5 py-2 text-xs font-semibold text-slate-300 hover:bg-white/10"
+                  >
+                    {isBn ? 'সব বন্ধ করুন · হোমে যান' : 'Clear & Go Home'}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="flex h-9 shrink-0 items-center justify-around border-t border-white/10 bg-black px-8 text-slate-300">
+              <button
+                type="button"
+                onClick={() => handlePhoneButton('recents')}
+                className={`flex h-7 w-10 items-center justify-center rounded-md transition ${
+                  phoneScreenMode === 'recents' ? 'bg-white/15 text-[#10A37F]' : 'hover:bg-white/10'
+                }`}
+                title={isBn ? 'রিসেন্ট অ্যাপস' : 'Recents'}
+                aria-label="Android Recents"
+              >
+                <Square className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => handlePhoneButton('home')}
+                className={`flex h-7 w-10 items-center justify-center rounded-md transition ${
+                  phoneScreenMode === 'home' ? 'bg-white/15 text-[#10A37F]' : 'hover:bg-white/10'
+                }`}
+                title={isBn ? 'হোম স্ক্রিন' : 'Home'}
+                aria-label="Android Home"
+              >
+                <Circle className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => handlePhoneButton('back')}
+                className="flex h-7 w-10 items-center justify-center rounded-md hover:bg-white/10 active:scale-90"
+                title={isBn ? 'পিছনে যান' : 'Back'}
+                aria-label="Android Back"
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  // Dashboard / Form Mode — 100% Pitch-Black Dark IDE Background
+  if (!activeProject) {
+    return (
+      <div className="flex h-full flex-col overflow-y-auto bg-[#050608] text-slate-100">
+        <header className="sticky top-0 z-20 flex h-14 shrink-0 items-center justify-between border-b border-[#1C212C] bg-[#090B10] px-4">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={onOpenMobileSidebar}
+              className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-300 hover:bg-[#161B26] md:hidden"
+              aria-label="Open menu"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+            <div className="flex items-center gap-2.5">
+              <BrandLogo size={28} />
+              <span className="font-display text-sm font-bold tracking-tight text-slate-100 whitespace-nowrap">
+                {isBn ? 'ওয়েবসাইট ও অ্যাপ ডেভেলপার' : 'AI Website & App Developer'}
+              </span>
+            </div>
+          </div>
+
+          <span className="hidden text-xs font-medium text-slate-400 sm:inline">
+            Mafia AI · Dark Studio
+          </span>
+        </header>
+
+        {errorMsg && (
+          <div className="mx-auto mt-4 w-full max-w-5xl px-4 sm:px-6 lg:px-8">
+            <div className="flex items-center justify-between rounded-xl border border-red-900/60 bg-red-950/60 px-4 py-3 text-xs font-medium text-red-200">
+              <span>{errorMsg}</span>
+              <button type="button" onClick={() => setErrorMsg('')} className="underline">
+                Close
+              </button>
+            </div>
+          </div>
+        )}
+
+        <DeveloperPromptForm
+          isBn={isBn}
+          projects={projects}
+          loadingProjects={loadingProjects}
+          generating={generating}
+          onStartGenerate={handleStartGenerate}
+          onOpenProject={handleOpenProject}
+          onDeleteProject={handleDeleteProject}
+        />
+
+        {generationBanner}
+
+        {toastMsg && (
+          <div className="fixed bottom-6 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full border border-[#1C212C] bg-[#11151E] px-4 py-2 text-xs font-medium text-white shadow-xl">
+            <Check className="h-3.5 w-3.5 text-[#10A37F]" />
+            <span>{toastMsg}</span>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const showSideOnMobile = mobilePane === 'ai' || mobilePane === 'share';
+  const showMainOnMobile = mobilePane === 'preview' || mobilePane === 'code';
+
+  // Active Project Workspace — 100% Deep Black IDE & Coding Studio
+  return (
+    <div className="flex h-full flex-col overflow-hidden bg-[#050608] text-slate-100">
+      {/* Top Studio Bar */}
+      <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[#1C212C] bg-[#090B10] px-3 sm:px-4">
+        <div className="flex min-w-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={onOpenMobileSidebar}
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-slate-300 hover:bg-[#161B26] md:hidden"
+            aria-label="Open menu"
+          >
+            <Menu className="h-5 w-5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveProject(null)}
+            className="flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-[#1C212C] bg-[#11141D] px-2.5 text-xs font-semibold text-slate-200 transition hover:border-[#2C3545] hover:bg-[#161B26] whitespace-nowrap"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">{isBn ? 'সব প্রজেক্ট' : 'Projects'}</span>
+          </button>
+
+          <div className="min-w-0 pl-1">
+            <div className="flex items-center gap-2">
+              <h1 className="font-display truncate text-sm font-bold text-slate-100">
+                {activeProject.name}
+              </h1>
+              <span className="hidden font-mono text-[11px] font-medium text-slate-500 tabular-nums sm:inline">
+                v{activeProject.currentVersion}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Center Desktop View Switcher */}
+        <div className="hidden items-center gap-1 rounded-xl border border-[#1C212C] bg-[#050608] p-1 md:flex">
+          <button
+            type="button"
+            onClick={() => setMainTab('preview')}
+            className={`flex min-h-[34px] items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-semibold whitespace-nowrap transition ${
+              mainTab === 'preview' ? 'bg-[#161B26] text-white' : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Eye className="h-3.5 w-3.5 text-[#10A37F]" />
+            <span>{isBn ? 'লাইভ রান' : 'Run Live'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setMainTab('split')}
+            className={`hidden min-h-[34px] items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold whitespace-nowrap transition lg:flex ${
+              mainTab === 'split' ? 'bg-[#161B26] text-white' : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Columns2 className="h-3.5 w-3.5 text-[#10A37F]" />
+            <span>{isBn ? 'কোড + রান' : 'Split'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setMainTab('code')}
+            className={`flex min-h-[34px] items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-semibold whitespace-nowrap transition ${
+              mainTab === 'code' ? 'bg-[#161B26] text-white' : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Code2 className="h-3.5 w-3.5 text-[#10A37F]" />
+            <span>{isBn ? 'কোড দেখুন' : 'Code'}</span>
+          </button>
+        </div>
+
+        {/* Right Actions */}
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setSideTab('share');
+              setMobilePane('share');
+            }}
+            className="flex h-9 items-center gap-1.5 rounded-xl border border-[#1C212C] bg-[#11141D] px-2.5 text-xs font-semibold text-slate-200 transition hover:bg-[#161B26] whitespace-nowrap sm:px-3"
+          >
+            <Download className="h-3.5 w-3.5 text-[#10A37F]" />
+            <span>{isBn ? 'ডাউনলোড' : 'Download'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setSideTab('share');
+              setMobilePane('share');
+              if (activeProject.publishStatus !== 'published') {
+                void handlePublish();
+              }
+            }}
+            disabled={publishing}
+            className="flex h-9 items-center gap-1.5 rounded-xl bg-[#10A37F] px-3 text-xs font-semibold text-white transition hover:bg-[#0D8A6B] disabled:opacity-60 whitespace-nowrap"
+          >
+            {publishing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CloudUpload className="h-3.5 w-3.5" />}
+            <span>{activeProject.publishStatus === 'published' ? (isBn ? 'লাইভ লিংক' : 'Live') : isBn ? 'পাবলিশ' : 'Publish'}</span>
+          </button>
+        </div>
+      </header>
+
+      {errorMsg && (
+        <div className="flex items-center justify-between border-b border-red-900/60 bg-red-950/70 px-4 py-2 text-xs font-medium text-red-200">
+          <span>{errorMsg}</span>
+          <button type="button" onClick={() => setErrorMsg('')} className="underline">
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Main Dark Split Workspace */}
+      <div className="flex min-h-0 flex-1 overflow-hidden pb-14 md:pb-0">
+        {/* LEFT PANEL (Deep Black) */}
+        <aside
+          className={`flex h-full w-full shrink-0 flex-col border-r border-[#1C212C] bg-[#090B10] md:w-[360px] lg:w-[390px] ${
+            showSideOnMobile ? 'flex' : 'hidden md:flex'
+          }`}
+        >
+          <div className="grid grid-cols-3 border-b border-[#1C212C] bg-[#050608] p-1 text-xs font-semibold">
+            {(
+              [
+                { id: 'ai', label: isBn ? 'AI পরিবর্তন' : 'AI Edit', icon: <Sparkles className="h-3.5 w-3.5" /> },
+                { id: 'share', label: isBn ? 'ডাউনলোড ও লাইভ' : 'Download & Live', icon: <Download className="h-3.5 w-3.5" /> },
+                { id: 'versions', label: isBn ? 'ভার্সন' : 'Versions', icon: <History className="h-3.5 w-3.5" /> },
+              ] as const
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setSideTab(t.id)}
+                className={`flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg px-2 py-1 transition ${
+                  sideTab === t.id
+                    ? 'bg-[#161B26] text-[#34D399]'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {t.icon}
+                <span className="truncate">{t.label}</span>
+              </button>
+            ))}
+          </div>
+
+          {/* TAB 1: AI Edit Chat */}
+          {sideTab === 'ai' && (
+            <div className="flex min-h-0 flex-1 flex-col bg-[#090B10]">
+              <div className="flex-1 space-y-3 overflow-y-auto p-3.5">
+                {chatMessages.map((msg) => (
+                  <div
+                    key={msg.id}
+                    className={`rounded-2xl p-3 text-xs leading-relaxed ${
+                      msg.role === 'user'
+                        ? 'ml-6 border border-[#242C3D] bg-[#161B26] text-slate-100'
+                        : 'mr-2 border border-[#1C212C] bg-[#0D1017] text-slate-200'
+                    }`}
+                  >
+                    {msg.role === 'assistant' ? (
+                      <MarkdownMessage content={msg.message} />
+                    ) : (
+                      <p className="whitespace-pre-wrap">{msg.message}</p>
+                    )}
+                    {msg.changedFiles && msg.changedFiles.length > 0 && (
+                      <div className="mt-2 border-t border-[#1C212C] pt-1.5 text-[11px] text-slate-400">
+                        <span>{isBn ? 'আপডেট ফাইল:' : 'Updated:'} </span>
+                        <span className="font-mono text-slate-300">{msg.changedFiles.slice(0, 4).join(', ')}</span>
+                        {msg.changedFiles.length > 4 && ` +${msg.changedFiles.length - 4}`}
+                      </div>
+                    )}
+                  </div>
+                ))}
+
+                {aiEditing && (
+                  <div className="flex items-center gap-2 rounded-2xl border border-[#1C212C] bg-[#0D1017] p-3 text-xs text-slate-300">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#10A37F]" />
+                    <span>{isBn ? 'AI আপনার চাহিদা অনুযায়ী আপডেট করছে...' : 'Updating code...'}</span>
+                  </div>
+                )}
+                <div ref={chatBottomRef} />
+              </div>
+
+              <div className="border-t border-[#1C212C] bg-[#050608] px-3 pt-2.5 pb-2">
+                <div className="no-scrollbar flex gap-1.5 overflow-x-auto pb-1.5">
+                  {QUICK_AI_EDITS.map((q) => (
+                    <button
+                      key={q}
+                      type="button"
+                      onClick={() => setAiPrompt(q)}
+                      className="shrink-0 rounded-lg border border-[#1C212C] bg-[#11141D] px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:border-[#10A37F] hover:text-white"
+                    >
+                      {q}
+                    </button>
+                  ))}
+                </div>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleAiEditSubmit();
+                  }}
+                  className="mt-1 flex items-end gap-2"
+                >
+                  <textarea
+                    rows={2}
+                    value={aiPrompt}
+                    onChange={(e) => setAiPrompt(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault();
+                        void handleAiEditSubmit();
+                      }
+                    }}
+                    placeholder={
+                      isBn
+                        ? 'যেকোনো পরিবর্তন বা নতুন ফিচার লিখুন...'
+                        : 'Ask AI to change design, add features, or fix anything...'
+                    }
+                    className="flex-1 resize-none rounded-xl border border-[#1C212C] bg-[#0D1017] p-2.5 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-[#10A37F]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={aiEditing || !aiPrompt.trim()}
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#10A37F] text-white transition hover:bg-[#0D8A6B] disabled:opacity-50"
+                    aria-label="Send AI instruction"
+                  >
+                    <Send className="h-4 w-4" />
+                  </button>
+                </form>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 2: Download & Publish */}
+          {sideTab === 'share' && (
+            <div className="flex-1 space-y-4 overflow-y-auto bg-[#090B10] p-4">
+              <div className="rounded-xl border border-[#1C212C] bg-[#0D1017] p-3.5">
+                <h3 className="font-display text-xs font-bold text-slate-100">
+                  {isBn ? '১. সরাসরি ব্যবহারের জন্য ডাউনলোড' : '1. Instant Offline/Browser App'}
+                </h3>
+                <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+                  {isBn
+                    ? 'এই ফাইল ডাউনলোড করে মোবাইল বা কম্পিউটারের যেকোনো ব্রাউজারে ওপেন করলেই সম্পূর্ণ ওয়েবসাইট/অ্যাপ চালু হয়ে যাবে।'
+                    : 'Single self-contained file that runs directly in any mobile or desktop browser.'}
+                </p>
+                <div className="mt-3 space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleDownload('standalone')}
+                    className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl bg-[#10A37F] px-3 py-2 text-xs font-semibold text-white transition hover:bg-[#0D8A6B]"
+                  >
+                    <Download className="h-4 w-4" />
+                    <span>
+                      {activeProject.targetType === 'android'
+                        ? isBn
+                          ? 'মোবাইল অ্যাপ ফাইল ডাউনলোড (.HTML)'
+                          : 'Download Mobile App (.HTML)'
+                        : isBn
+                          ? 'ওয়েবসাইট ফাইল ডাউনলোড (.HTML)'
+                          : 'Download Ready Website (.HTML)'}
+                    </span>
+                  </button>
+
+                  {hasAndroidPreviewFile && (
+                    <button
+                      type="button"
+                      onClick={() => void handleDownload('android-html')}
+                      className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl border border-[#1C212C] bg-[#161B26] px-3 py-2 text-xs font-semibold text-slate-200 transition hover:border-[#10A37F]"
+                    >
+                      <Smartphone className="h-4 w-4 text-[#10A37F]" />
+                      <span>{isBn ? 'অ্যান্ড্রয়েড অ্যাপ ফাইল ডাউনলোড (.HTML)' : 'Download Android App (.HTML)'}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-[#1C212C] bg-[#0D1017] p-3.5">
+                <h3 className="font-display text-xs font-bold text-slate-100">
+                  {isBn ? '২. সম্পূর্ণ প্রজেক্ট ও ডাটাবেস কোড (ZIP)' : '2. Full Source Code & Database (ZIP)'}
+                </h3>
+                <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+                  {isBn
+                    ? 'ফ্রন্টএন্ড, Node.js ব্যাকএন্ড, SQLite ডাটাবেস ও অ্যান্ড্রয়েড সোর্স ফাইলসহ সম্পূর্ণ প্রজেক্ট।'
+                    : 'Includes Frontend, Express Server, SQLite Database, and Android source files.'}
+                </p>
+                <div className="mt-3 space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleDownload('full')}
+                    className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl border border-[#242C3D] bg-[#161B26] px-3 py-2 text-xs font-semibold text-white transition hover:bg-[#1E2534]"
+                  >
+                    <Download className="h-4 w-4" />
+                    <span>{isBn ? 'সম্পূর্ণ প্রজেক্ট ZIP ডাউনলোড' : 'Download Full Project ZIP'}</span>
+                  </button>
+
+                  {activeProject.targetType !== 'website' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleDownload('android')}
+                      className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl border border-[#1C212C] bg-[#050608] px-3 py-2 text-xs font-semibold text-slate-300 transition hover:border-[#10A37F]"
+                    >
+                      <Smartphone className="h-4 w-4 text-[#10A37F]" />
+                      <span>{isBn ? 'অ্যান্ড্রয়েড Flutter/APK সোর্স (.ZIP)' : 'Download Android Source (.ZIP)'}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-[#1C212C] bg-[#0D1017] p-3.5">
+                <h3 className="font-display text-xs font-bold text-slate-100">
+                  {isBn ? '৩. সবার জন্য লাইভ ওয়েবসাইট লিংক' : '3. Live Shareable Link'}
+                </h3>
+                <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+                  {isBn
+                    ? 'এক ক্লিকে অনলাইনে লাইভ করুন — যে কেউ লিংকে ক্লিক করে মোবাইল বা পিসিতে চালাতে পারবে।'
+                    : 'Publish online with one click so anyone can open and use it.'}
+                </p>
+
+                <button
+                  type="button"
+                  onClick={() => void handlePublish()}
+                  disabled={publishing}
+                  className="mt-3 flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl border border-[#10A37F]/60 bg-[#10A37F]/15 px-3 py-2 text-xs font-semibold text-[#34D399] transition hover:bg-[#10A37F]/25 disabled:opacity-60"
+                >
+                  {publishing ? <Loader2 className="h-4 w-4 animate-spin" /> : <CloudUpload className="h-4 w-4" />}
+                  <span>
+                    {activeProject.publishStatus === 'published'
+                      ? isBn
+                        ? 'আপডেটসহ পুনরায় পাবলিশ করুন'
+                        : 'Republish Updates'
+                      : isBn
+                        ? 'লাইভ লিংক তৈরি করুন'
+                        : 'Publish Live Link'}
+                  </span>
+                </button>
+
+                {activeProject.publishStatus === 'published' && activeProject.publishUrl && (
+                  <div className="mt-3 space-y-2 rounded-xl border border-[#10A37F]/40 bg-[#050608] p-2.5">
+                    <div className="break-all rounded-lg border border-[#1C212C] bg-[#0B0D12] p-2 font-mono text-[11px] text-slate-200">
+                      {activeProject.publishUrl}
+                    </div>
+                    <div className="flex gap-2">
+                      <a
+                        href={activeProject.publishUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#10A37F] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0D8A6B]"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        <span>{isBn ? 'ওপেন করুন' : 'Open'}</span>
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(activeProject.publishUrl);
+                          showNotice(isBn ? 'লিংক কপি হয়েছে!' : 'Link copied!');
+                        }}
+                        className="flex items-center justify-center gap-1 rounded-lg border border-[#1C212C] bg-[#161B26] px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-[#1E2534]"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                        <span>{isBn ? 'কপি' : 'Copy'}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {activeProject.targetType !== 'website' && androidDraft && (
+                <div className="space-y-2.5 rounded-xl border border-[#1C212C] bg-[#0D1017] p-3.5">
+                  <div className="flex items-center gap-2.5">
+                    <div
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-xs font-extrabold text-white"
+                      style={{ backgroundColor: androidDraft.iconColor || '#10A37F' }}
+                    >
+                      {androidDraft.iconSymbol || 'MA'}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-bold text-slate-100">{androidDraft.appName}</div>
+                      <div className="font-mono truncate text-[10px] text-slate-500">{androidDraft.packageName}</div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={androidDraft.appName}
+                      onChange={(e) => setAndroidDraft((d) => (d ? { ...d, appName: e.target.value } : d))}
+                      placeholder="App Name"
+                      className="rounded-lg border border-[#1C212C] bg-[#050608] px-2.5 py-1.5 text-xs text-slate-100"
+                    />
+                    <input
+                      type="text"
+                      maxLength={2}
+                      value={androidDraft.iconSymbol}
+                      onChange={(e) =>
+                        setAndroidDraft((d) => (d ? { ...d, iconSymbol: e.target.value.toUpperCase() } : d))
+                      }
+                      placeholder="MA"
+                      className="rounded-lg border border-[#1C212C] bg-[#050608] px-2.5 py-1.5 text-center font-mono text-xs font-bold uppercase text-white"
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      {['#10A37F', '#2563EB', '#7C3AED', '#DC2626', '#D97706'].map((c) => (
+                        <button
+                          key={c}
+                          type="button"
+                          onClick={() => setAndroidDraft((d) => (d ? { ...d, iconColor: c } : d))}
+                          className={`h-5 w-5 rounded-full border ${
+                            androidDraft.iconColor === c ? 'border-white scale-110' : 'border-transparent'
+                          }`}
+                          style={{ backgroundColor: c }}
+                          aria-label={`Color ${c}`}
+                        />
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveAndroidSettings()}
+                      disabled={savingAndroid}
+                      className="rounded-lg bg-[#161B26] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#10A37F] disabled:opacity-50"
+                    >
+                      {savingAndroid ? '...' : isBn ? 'সেভ আইকন' : 'Save Icon'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 3: Version History */}
+          {sideTab === 'versions' && (
+            <div className="flex-1 space-y-2.5 overflow-y-auto bg-[#090B10] p-4">
+              <div className="mb-2">
+                <h3 className="font-display text-sm font-bold text-slate-100">
+                  {isBn ? 'ভার্সন হিস্ট্রি' : 'Version History'}
+                </h3>
+                <p className="text-xs text-slate-400">
+                  {isBn
+                    ? 'প্রয়োজন হলে এক ক্লিকে আগের অবস্থায় ফিরে যান।'
+                    : 'Restore any previous version in one click.'}
+                </p>
+              </div>
+              {versions.map((ver) => (
+                <div
+                  key={ver.id}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-[#1C212C] bg-[#0D1017] p-3"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-100">
+                      <span className="font-mono text-[#10A37F] tabular-nums">v{ver.versionNumber}</span>
+                      <span className="truncate">{ver.label}</span>
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
+                      {new Date(ver.createdAt).toLocaleString()} · {ver.fileCount} files
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleRestoreVersion(ver.id, ver.versionNumber)}
+                    className="flex shrink-0 items-center gap-1 rounded-lg border border-[#1C212C] bg-[#161B26] px-2.5 py-1.5 text-xs font-semibold text-slate-200 hover:border-[#10A37F] hover:text-[#34D399]"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>{isBn ? 'রিস্টোর' : 'Restore'}</span>
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </aside>
+
+        {/* RIGHT PANEL: Dark Coding IDE & Live Runner */}
+        <section
+          className={`flex min-w-0 flex-1 flex-col bg-[#050608] ${
+            showMainOnMobile ? 'flex' : 'hidden md:flex'
+          }`}
+        >
+          {/* Dark Toolbar Strip */}
+          <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[#1C212C] bg-[#090B10] px-3">
+            {mainTab === 'preview' ? (
+              <>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewDevice('desktop')}
+                    className={`flex h-8 items-center gap-1 rounded-lg px-2.5 text-xs font-semibold transition ${
+                      previewDevice === 'desktop'
+                        ? 'bg-[#161B26] text-white'
+                        : 'text-slate-400 hover:bg-[#11141D] hover:text-slate-200'
+                    }`}
+                  >
+                    <Monitor className="h-3.5 w-3.5" />
+                    <span>{isBn ? 'ডেস্কটপ' : 'Desktop'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewDevice('mobile')}
+                    className={`flex h-8 items-center gap-1 rounded-lg px-2.5 text-xs font-semibold transition ${
+                      previewDevice === 'mobile'
+                        ? 'bg-[#161B26] text-white'
+                        : 'text-slate-400 hover:bg-[#11141D] hover:text-slate-200'
+                    }`}
+                  >
+                    <Smartphone className="h-3.5 w-3.5" />
+                    <span>{isBn ? 'ফোন' : 'Phone'}</span>
+                  </button>
+
+                  {hasAndroidPreviewFile && (
+                    <div className="ml-1 flex items-center gap-1 rounded-lg border border-[#1C212C] bg-[#050608] p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPreviewTargetEntry('index.html');
+                          setPreviewDevice('desktop');
+                        }}
+                        className={`flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-semibold transition ${
+                          previewTargetEntry !== 'android_preview.html'
+                            ? 'bg-[#161B26] text-white'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <Globe className="h-3 w-3" />
+                        <span>{isBn ? 'ওয়েবসাইট' : 'Website'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPreviewTargetEntry('android_preview.html');
+                          setPreviewDevice('mobile');
+                        }}
+                        className={`flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-semibold transition ${
+                          previewTargetEntry === 'android_preview.html'
+                            ? 'bg-[#161B26] text-[#34D399]'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <Smartphone className="h-3 w-3" />
+                        <span>{isBn ? 'অ্যাপ রান' : 'App Run'}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleResetRuntimeData()}
+                    className="hidden h-8 items-center gap-1 rounded-lg border border-[#1C212C] bg-[#11141D] px-2 text-[11px] font-medium text-slate-300 hover:border-[#2C3545] hover:text-white sm:flex"
+                    title={isBn ? 'অ্যাপের সেভ ডাটা রিসেট' : 'Reset app saved data'}
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    <span>{isBn ? 'ডাটা রিসেট' : 'Reset Data'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPreviewError(null);
+                      setPreviewRefreshKey((k) => k + 1);
+                    }}
+                    className="flex h-8 items-center gap-1 rounded-lg border border-[#1C212C] bg-[#11141D] px-2.5 text-xs font-medium text-slate-200 hover:border-[#2C3545]"
+                    title="Refresh"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">{isBn ? 'রিফ্রেশ' : 'Reload'}</span>
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="flex min-w-0 items-center gap-2">
+                  <FileCode2 className="h-4 w-4 shrink-0 text-[#10A37F]" />
+                  <span className="font-mono truncate text-xs font-semibold text-slate-200">
+                    {activeFile?.path || 'index.html'}
+                  </span>
+                  {hasUnsavedEdits && (
+                    <span className="text-[11px] font-medium text-amber-400">
+                      · {isBn ? 'অসংরক্ষিত' : 'Unsaved'}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (activeFile) {
+                        void navigator.clipboard.writeText(activeFile.content);
+                        setCopiedCode(true);
+                        setTimeout(() => setCopiedCode(false), 1800);
+                      }
+                    }}
+                    className="flex h-8 items-center gap-1 rounded-lg border border-[#1C212C] bg-[#11141D] px-2.5 text-xs font-medium text-slate-200 hover:border-[#2C3545]"
+                  >
+                    {copiedCode ? <Check className="h-3.5 w-3.5 text-[#10A37F]" /> : <Copy className="h-3.5 w-3.5" />}
+                    <span>{copiedCode ? 'Copied' : 'Copy'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSideTab('ai');
+                      setMobilePane('ai');
+                      setAiPrompt(
+                        isBn
+                          ? `${activeFile?.path || 'এই'} ফাইলটি পর্যালোচনা করে উন্নতি করো:`
+                          : `Improve ${activeFile?.path}: `
+                      );
+                    }}
+                    className="hidden h-8 items-center gap-1 rounded-lg border border-[#1C212C] bg-[#11141D] px-2.5 text-xs font-medium text-slate-200 hover:border-[#10A37F] hover:text-[#34D399] sm:flex"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    <span>{isBn ? 'AI সহায়তা' : 'Ask AI'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveManualFiles(true)}
+                    disabled={savingFiles || !hasUnsavedEdits}
+                    className="flex h-8 items-center gap-1 rounded-lg bg-[#10A37F] px-3 text-xs font-semibold text-white transition hover:bg-[#0D8A6B] disabled:opacity-50"
+                  >
+                    {savingFiles ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                    <span>{isBn ? 'সেভ' : 'Save'}</span>
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+
+          {previewError && (mainTab === 'preview' || mainTab === 'split') && (
+            <div className="flex items-center justify-between gap-3 border-b border-amber-900/60 bg-amber-950/60 px-4 py-2 text-xs text-amber-200">
+              <div className="flex min-w-0 items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+                <span className="truncate font-mono">{previewError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  void handleAiEditSubmit(
+                    `এই runtime error-টি ঠিক করো এবং কোডটি নিরাপদ করো: ${previewError}`,
+                    'fix-error'
+                  )
+                }
+                disabled={aiEditing}
+                className="shrink-0 rounded-lg bg-amber-600 px-3 py-1 text-xs font-semibold text-white hover:bg-amber-700"
+              >
+                {isBn ? 'AI দিয়ে ঠিক করুন' : 'Auto-Fix'}
+              </button>
+            </div>
+          )}
+
+          {/* Main Dark Area */}
+          {mainTab === 'preview' ? (
+            <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-[#050608] p-2 sm:p-4">
+              {renderLiveRunner()}
+            </div>
+          ) : mainTab === 'split' ? (
+            <div className="grid min-h-0 flex-1 grid-cols-1 overflow-hidden lg:grid-cols-2">
+              <div className="flex min-h-0 flex-col overflow-hidden border-r border-[#1C212C]">
+                <div className="max-h-36 shrink-0 overflow-y-auto border-b border-[#1C212C] bg-[#090B10]">
+                  <div className="flex flex-wrap gap-1 p-1.5">
+                    {activeProject.files.map((f) => {
+                      const active = f.path === activeFile?.path;
+                      return (
+                        <button
+                          key={f.path}
+                          type="button"
+                          onClick={() => setActiveFilePath(f.path)}
+                          className={`rounded-md px-2 py-1 font-mono text-[11px] transition ${
+                            active
+                              ? 'bg-[#10A37F]/20 font-semibold text-[#34D399]'
+                              : 'text-slate-400 hover:bg-[#161B26] hover:text-slate-200'
+                          }`}
+                        >
+                          {f.path}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className="flex min-h-0 flex-1 overflow-auto bg-[#040507] text-slate-100">
+                  <div
+                    aria-hidden="true"
+                    className="select-none border-r border-[#161B24] bg-[#07090D] px-2.5 py-3 text-right font-mono text-xs leading-6 text-slate-600 tabular-nums"
+                  >
+                    {Array.from({ length: codeLineCount }, (_, idx) => (
+                      <div key={idx}>{idx + 1}</div>
+                    ))}
+                  </div>
+                  <textarea
+                    spellCheck={false}
+                    value={activeFile?.content || ''}
+                    onChange={(e) => handleLocalCodeChange(e.target.value)}
+                    className="min-h-full w-full flex-1 resize-none bg-transparent p-3 font-mono text-xs leading-6 text-slate-100 outline-none"
+                  />
+                </div>
+              </div>
+              <div className="flex min-h-0 items-center justify-center overflow-auto bg-[#050608] p-3">
+                {renderLiveRunner()}
+              </div>
+            </div>
+          ) : (
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[#040507] sm:flex-row">
+              {/* Dark File Explorer */}
+              <div className="max-h-48 shrink-0 overflow-y-auto border-b border-[#1C212C] bg-[#080A0F] sm:max-h-none sm:w-56 sm:border-r sm:border-b-0">
+                <div className="flex items-center gap-1.5 border-b border-[#1C212C] px-3 py-2 text-[11px] font-bold tracking-wide text-slate-400">
+                  <FolderTree className="h-3.5 w-3.5 text-[#10A37F]" />
+                  <span>{isBn ? 'ফাইল' : 'Files'}</span>
+                  <span className="font-mono tabular-nums">({activeProject.files.length})</span>
+                  <button
+                    type="button"
+                    onClick={() => setCreatingFile((v) => !v)}
+                    className="ml-auto flex h-6 w-6 items-center justify-center rounded-md border border-[#1C212C] bg-[#11141D] text-slate-300 hover:border-[#10A37F] hover:text-[#34D399]"
+                    title={isBn ? 'নতুন ফাইল' : 'New file'}
+                    aria-label="New file"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                {creatingFile && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      handleAddNewFile();
+                    }}
+                    className="flex items-center gap-1 border-b border-[#1C212C] bg-[#0B0D12] p-1.5"
+                  >
+                    <input
+                      type="text"
+                      value={newFileName}
+                      onChange={(e) => setNewFileName(e.target.value)}
+                      placeholder="about.html"
+                      className="min-w-0 flex-1 rounded-md border border-[#1C212C] bg-[#040507] px-2 py-1 font-mono text-[11px] text-slate-100 outline-none focus:border-[#10A37F]"
+                      autoFocus
+                    />
+                    <button
+                      type="submit"
+                      className="rounded-md bg-[#10A37F] px-2 py-1 text-[11px] font-semibold text-white"
+                    >
+                      +
+                    </button>
+                  </form>
+                )}
+
+                <div className="space-y-0.5 p-1.5">
+                  {activeProject.files.map((f) => {
+                    const active = f.path === activeFile?.path;
+                    return (
+                      <div
+                        key={f.path}
+                        className={`group flex items-center gap-1 rounded-lg px-2 py-1.5 font-mono text-[11px] transition ${
+                          active
+                            ? 'bg-[#10A37F]/15 font-semibold text-[#34D399]'
+                            : 'text-slate-400 hover:bg-[#141822] hover:text-slate-200'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setActiveFilePath(f.path)}
+                          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                        >
+                          <FileCode2 className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                          <span className="truncate">{f.path}</span>
+                        </button>
+                        {activeProject.files.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteFile(f.path)}
+                            className="hidden h-5 w-5 shrink-0 items-center justify-center rounded text-slate-500 hover:bg-red-950/60 hover:text-red-400 group-hover:flex"
+                            title={isBn ? 'ফাইল মুছুন' : 'Delete file'}
+                            aria-label={`Delete ${f.path}`}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Pitch-Black Code Editor */}
+              <div className="flex min-h-0 flex-1 overflow-auto bg-[#040507] text-slate-100">
+                <div
+                  aria-hidden="true"
+                  className="select-none border-r border-[#161B24] bg-[#07090D] px-3 py-3 text-right font-mono text-xs leading-6 text-slate-600 tabular-nums"
+                >
+                  {Array.from({ length: codeLineCount }, (_, idx) => (
+                    <div key={idx}>{idx + 1}</div>
+                  ))}
+                </div>
+                <textarea
+                  spellCheck={false}
+                  value={activeFile?.content || ''}
+                  onChange={(e) => handleLocalCodeChange(e.target.value)}
+                  className="min-h-full w-full flex-1 resize-none bg-transparent p-3 font-mono text-xs leading-6 text-slate-100 outline-none"
+                />
+              </div>
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* Dark Mobile Bottom Navigation Bar */}
+      <nav
+        aria-label="Developer Mobile Navigation"
+        className="fixed right-0 bottom-0 left-0 z-30 grid h-14 grid-cols-4 border-t border-[#1C212C] bg-[#090B10]/95 backdrop-blur-md md:hidden"
+      >
+        <button
+          type="button"
+          onClick={() => {
+            setMainTab('preview');
+            setMobilePane('preview');
+          }}
+          className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[10px] font-semibold ${
+            mobilePane === 'preview' ? 'text-[#34D399]' : 'text-slate-400'
+          }`}
+        >
+          <Eye className="h-5 w-5" />
+          <span>{isBn ? 'লাইভ রান' : 'Run'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setMainTab('code');
+            setMobilePane('code');
+          }}
+          className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[10px] font-semibold ${
+            mobilePane === 'code' ? 'text-[#34D399]' : 'text-slate-400'
+          }`}
+        >
+          <Code2 className="h-5 w-5" />
+          <span>{isBn ? 'কোড' : 'Code'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setSideTab('ai');
+            setMobilePane('ai');
+          }}
+          className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[10px] font-semibold ${
+            mobilePane === 'ai' ? 'text-[#34D399]' : 'text-slate-400'
+          }`}
+        >
+          <Sparkles className="h-5 w-5" />
+          <span>{isBn ? 'AI এডিট' : 'AI Edit'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setSideTab('share');
+            setMobilePane('share');
+          }}
+          className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[10px] font-semibold ${
+            mobilePane === 'share' ? 'text-[#34D399]' : 'text-slate-400'
+          }`}
+        >
+          <Download className="h-5 w-5" />
+          <span>{isBn ? 'ডাউনলোড' : 'Download'}</span>
+        </button>
+      </nav>
+
+      {generationBanner}
+
+      {toastMsg && (
+        <div className="fixed bottom-16 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full border border-[#1C212C] bg-[#11151E] px-4 py-2 text-xs font-medium text-white shadow-xl md:bottom-6">
+          <Check className="h-3.5 w-3.5 text-[#10A37F]" />
+          <span>{toastMsg}</span>
+        </div>
+      )}
+    </div>
+  );
+};
